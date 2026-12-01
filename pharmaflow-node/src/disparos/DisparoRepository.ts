@@ -276,8 +276,15 @@ export class DisparoRepository implements PausasDosProdutos {
   }
 
   /** Agendados cuja hora já chegou — usado pelo scheduler. */
-  async buscarDisparosPendentes(agora: Date): Promise<DisparoGrupo[]> {
-    return this.db.select().from(disparosGrupo).where(
+  /**
+   * Só os ids: quem envia relê cada disparo na hora (executarDisparo). Trazer
+   * a linha inteira carregava o `midias_json` de TODAS as campanhas do horário
+   * de uma vez (68 MB às 18:00 de 30/11) e o kernel matava a API por falta de
+   * memória no meio do envio — o cursor não era gravado e o mesmo lote de
+   * produtos saía de novo na postagem seguinte (Gran Farma, 27–28/11).
+   */
+  async buscarDisparosPendentes(agora: Date): Promise<{ id: number }[]> {
+    return this.db.select({ id: disparosGrupo.id }).from(disparosGrupo).where(
       and(
         eq(disparosGrupo.status, 'agendado'),
         lte(disparosGrupo.proximoEnvio, agora),
@@ -430,8 +437,9 @@ export class DisparoRepository implements PausasDosProdutos {
    * sem isso o disparo fica "enviando" para sempre e ninguém percebe que a
    * oferta não foi ao ar.
    */
-  async buscarDisparosTravados(limite: Date): Promise<DisparoGrupo[]> {
-    return this.db.select().from(disparosGrupo).where(
+  /** Só id e hora: o detector não precisa das imagens (ver buscarDisparosPendentes). */
+  async buscarDisparosTravados(limite: Date): Promise<{ id: number; atualizadoEm: Date | null }[]> {
+    return this.db.select({ id: disparosGrupo.id, atualizadoEm: disparosGrupo.atualizadoEm }).from(disparosGrupo).where(
       and(
         eq(disparosGrupo.status, 'enviando'),
         lte(disparosGrupo.atualizadoEm, limite),

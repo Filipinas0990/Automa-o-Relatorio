@@ -560,27 +560,44 @@ export class DisparoService {
     // A mensagem vira legenda de cada criativo — ver montarEnvio
     const envio = montarEnvio(disparo.mensagem, rodizio.lote);
 
-    const { ok, status, data } = await this.campanhas.enfileirar({
-      disparoId,
-      instance:    instanceName,
-      message:     envio.texto || undefined,
-      groups:      grupos,
-      medias:      envio.midias,
-      callbackUrl: this.campanhas.callbackUrl() || undefined,
-    });
-
-    if (!ok) {
-      await this.disparos.atualizarDisparo(disparoId, { status: 'erro' });
-      throw new Error(
-        `Campanhas recusou o disparo (HTTP ${status}): ${JSON.stringify(data).slice(0, 200)}`,
-      );
-    }
-
-    // Só depois do aceite: recusa no motor não consome produto do rodízio
+    // Cursor gravado ANTES de entregar ao motor. Depois que o motor aceita, o
+    // envio sai mesmo que esta API morra; se o cursor só fosse gravado na
+    // volta, a postagem seguinte repetiria o mesmo lote (Gran Farma, 27–28/11:
+    // a API caiu por falta de memória entre o aceite e a gravação).
     await this.disparos.atualizarDisparo(disparoId, {
       cursorMidia:   rodizio.proximoCursor,
       midiasPuladas: rodizio.puladas,
     });
+
+    // Recusa ou falha na chamada: nada foi consumido, o cursor volta.
+    const devolverLote = () => this.disparos.atualizarDisparo(disparoId, {
+      status:        'erro',
+      cursorMidia:   disparo.cursorMidia ?? 0,
+      midiasPuladas: disparo.midiasPuladas ?? [],
+    });
+
+    let resposta: Awaited<ReturnType<ClienteCampanhas['enfileirar']>>;
+    try {
+      resposta = await this.campanhas.enfileirar({
+        disparoId,
+        instance:    instanceName,
+        message:     envio.texto || undefined,
+        groups:      grupos,
+        medias:      envio.midias,
+        callbackUrl: this.campanhas.callbackUrl() || undefined,
+      });
+    } catch (err) {
+      await devolverLote();
+      throw err;
+    }
+
+    const { ok, status, data } = resposta;
+    if (!ok) {
+      await devolverLote();
+      throw new Error(
+        `Campanhas recusou o disparo (HTTP ${status}): ${JSON.stringify(data).slice(0, 200)}`,
+      );
+    }
 
     logger.info(
       {

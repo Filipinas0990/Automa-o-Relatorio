@@ -11,7 +11,7 @@ import { eq } from 'drizzle-orm';
 import { api, criarGestor, conectarWhatsappFake, limparBanco } from './helpers';
 import { db } from '../src/database/db';
 import { disparosGrupo, type DisparoGrupo } from '../src/database/schema';
-import { disparoService } from '../src/composicao';
+import { disparoService, disparoRepository } from '../src/composicao';
 import { fatiarRodizio, loteDaVez, listaAcabou, PRODUTOS_POR_ENVIO } from '../src/disparos/rodizio';
 import { motivoParaNaoPausar, motivoParaNaoReativar, type SituacaoDaCampanha } from '../src/disparos/pausa';
 import type { MidiaDisparo } from '../src/disparos/types';
@@ -470,6 +470,59 @@ describe('Pausa no motor de campanhas (caminho de produção)', () => {
     const d = await doBanco(id);
     expect(d.status).toBe('agendado');                 // p1 ainda não foi ao ar
     expect(d.proximoEnvio).not.toBeNull();
+  });
+
+  it('o cursor já está gravado quando o motor recebe o lote (API pode cair logo depois)', async () => {
+    const g = await criarGestor();
+    await conectarWhatsappFake(g.id);
+    const id = await agendar(g.token);
+    const motor = simularMotor();
+
+    // No instante em que o motor recebe, lê o banco — é o que sobra se a API morrer ali
+    let cursorQuandoOMotorRecebeu: number | null = null;
+    const fetchDoMotor = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { body?: string }) => {
+      if (String(url).startsWith('http://motor.teste/disparo')) {
+        cursorQuandoOMotorRecebeu = (await doBanco(id)).cursorMidia;
+      }
+      return fetchDoMotor(url, init);
+    }));
+
+    await disparoService.executarDisparo(id);
+
+    expect(motor.chamadas).toBe(1);
+    expect(cursorQuandoOMotorRecebeu).toBe(3);
+  });
+
+  it('motor fora do ar (a chamada falha): o cursor volta e a campanha fica em erro', async () => {
+    const g = await criarGestor();
+    await conectarWhatsappFake(g.id);
+    const id = await agendar(g.token);
+    simularMotor();
+    const fetchDoMotor = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { body?: string }) => {
+      if (String(url).startsWith('http://motor.teste/disparo')) throw new Error('ECONNREFUSED');
+      return fetchDoMotor(url, init);
+    }));
+
+    await pausar(g.token, id, 1);
+    await expect(disparoService.executarDisparo(id)).rejects.toThrow(/ECONNREFUSED/);
+
+    const d = await doBanco(id);
+    expect(d.status).toBe('erro');
+    expect(d.cursorMidia).toBe(0);
+    expect(d.midiasPuladas).toEqual([]);
+  });
+
+  it('o agendador busca só os ids, sem as imagens (evita estourar a memória no horário cheio)', async () => {
+    const g = await criarGestor();
+    await conectarWhatsappFake(g.id);
+    const id = await agendar(g.token);
+    await db.update(disparosGrupo).set({ proximoEnvio: new Date(Date.now() - 60_000) }).where(eq(disparosGrupo.id, id));
+
+    const pendentes = await disparoRepository.buscarDisparosPendentes(new Date());
+
+    expect(pendentes).toEqual([{ id }]);
   });
 
   it('tudo pausado: o motor nem é chamado', async () => {
